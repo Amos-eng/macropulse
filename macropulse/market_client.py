@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from enum import Enum
-from typing import Generic, Literal, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 import httpx
 from pydantic import BaseModel, Field, field_validator
@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 Clock = Callable[[], float]
 Sleeper = Callable[[float], Awaitable[None]]
 V = TypeVar("V")
+T = TypeVar("T")
 
 RETRYABLE_STATUS = frozenset({408, 425, 429, 500, 502, 503, 504})
 
@@ -179,6 +180,37 @@ class CircuitBreaker:
             self._opened_at = self._clock()  # (re)open
 
 
+# --------------------------------------------------------------------------- parsing helpers
+
+
+class _FrankfurterSeries(BaseModel):
+    amount: float = 1.0
+    base: str
+    start_date: date
+    end_date: date
+    rates: dict[date, dict[str, float]]
+
+
+def _parse_latest(data: Any) -> RateQuote:
+    p = _FrankfurterPayload.model_validate(data)
+    return RateQuote(base=p.base, as_of=p.date, rates=p.rates, source="live")
+
+
+def _parse_series(data: Any) -> list[RateQuote]:
+    p = _FrankfurterSeries.model_validate(data)
+    return [
+        RateQuote(base=p.base, as_of=day, rates=rates, source="live")
+        for day, rates in sorted(p.rates.items())
+        if rates
+    ]
+
+
+def _normalise_symbols(base: str, symbols: Sequence[str] | None) -> tuple[str, ...] | None:
+    if not symbols:
+        return None
+    return tuple(sorted({s.upper() for s in symbols if s.upper() != base})) or None
+
+
 # --------------------------------------------------------------------------- client
 
 FallbackLoader = Callable[[str], Awaitable[RateQuote | None]]
@@ -226,18 +258,21 @@ class MarketClient:
     # ---- public -----------------------------------------------------------
 
     async def get_latest(self, base: str | None = None, symbols: Sequence[str] | None = None) -> RateQuote:
+        """Latest rates. Served from TTL cache when fresh; falls back to stale/persisted data on outage."""
         base = (base or self.settings.base_currency).upper()
-        syms = tuple(sorted({s.upper() for s in symbols if s.upper() != base})) if symbols else None
-        key = (base, syms)
+        syms = _normalise_symbols(base, symbols)
+        key = ("latest", base, syms)
 
         cached = self.cache.get(key)
         if cached is not None:
             return cached.with_source("cache")
 
+        params: dict[str, str] = {"from": base}
+        if syms:
+            params["to"] = ",".join(syms)
         try:
-            if not self.breaker.allow_request():
-                raise CircuitOpenError("circuit open; skipping upstream call")
-            quote = await self._fetch_with_retry(base, syms)
+            self._check_breaker()
+            quote = await self._fetch_with_retry("/latest", params, _parse_latest)
         except MarketDataError as exc:
             logger.warning("live FX fetch failed (%s); trying fallback", exc)
             return await self._fallback(key, base, exc)
@@ -245,7 +280,30 @@ class MarketClient:
         self.cache.set(key, quote)
         return quote
 
+    async def get_history(
+        self,
+        start: date,
+        end: date | None = None,
+        base: str | None = None,
+        symbols: Sequence[str] | None = None,
+    ) -> list[RateQuote]:
+        """Daily rates for [start, end] (business days only). Raises MarketDataError on failure."""
+        base = (base or self.settings.base_currency).upper()
+        syms = _normalise_symbols(base, symbols)
+        if end is not None and end < start:
+            raise ValueError("end must be on or after start")
+        path = f"/{start.isoformat()}..{end.isoformat() if end else ''}"
+        params: dict[str, str] = {"from": base}
+        if syms:
+            params["to"] = ",".join(syms)
+        self._check_breaker()
+        return await self._fetch_with_retry(path, params, _parse_series)
+
     # ---- internals --------------------------------------------------------
+
+    def _check_breaker(self) -> None:
+        if not self.breaker.allow_request():
+            raise CircuitOpenError("circuit open; skipping upstream call")
 
     def _backoff_delay(self, attempt: int, retry_after: float | None) -> float:
         s = self.settings
@@ -254,23 +312,21 @@ class MarketClient:
         raw = min(s.backoff_max_seconds, s.backoff_base_seconds * (2**attempt))
         return raw * self._rng.uniform(0.5, 1.0)  # "equal jitter"
 
-    async def _fetch_with_retry(self, base: str, symbols: tuple[str, ...] | None) -> RateQuote:
+    async def _fetch_with_retry(self, path: str, params: dict[str, str], parse: Callable[[Any], T]) -> T:
         max_attempts = self.settings.max_retries + 1
         last_exc: UpstreamError | None = None
         for attempt in range(max_attempts):
-            retry_after: float | None = None
             try:
-                quote = await self._fetch_once(base, symbols)
+                result = await self._fetch_once(path, params, parse)
                 self.breaker.record_success()
-                return quote
+                return result
             except UpstreamError as exc:
                 last_exc = exc
-                retry_after = exc.retry_after
                 if not exc.retryable:
                     # Client-side error (bad currency etc.) — not an outage, don't trip breaker.
                     raise
             if attempt < max_attempts - 1:
-                delay = self._backoff_delay(attempt, retry_after)
+                delay = self._backoff_delay(attempt, last_exc.retry_after)
                 logger.info("retrying FX fetch in %.2fs (attempt %d/%d)", delay, attempt + 2, max_attempts)
                 await self._sleep(delay)
 
@@ -278,13 +334,10 @@ class MarketClient:
         assert last_exc is not None
         raise last_exc
 
-    async def _fetch_once(self, base: str, symbols: tuple[str, ...] | None) -> RateQuote:
-        params: dict[str, str] = {"from": base}
-        if symbols:
-            params["to"] = ",".join(symbols)
+    async def _fetch_once(self, path: str, params: dict[str, str], parse: Callable[[Any], T]) -> T:
         self.attempts += 1
         try:
-            resp = await self._http.get("/latest", params=params)
+            resp = await self._http.get(path, params=params)
         except httpx.TimeoutException as exc:
             raise UpstreamError(f"timeout: {exc!r}", retryable=True) from exc
         except httpx.TransportError as exc:
@@ -300,11 +353,9 @@ class MarketClient:
             )
 
         try:
-            payload = _FrankfurterPayload.model_validate(resp.json())
-        except ValueError as exc:  # JSON decode or validation error
+            return parse(resp.json())
+        except ValueError as exc:  # JSON decode or pydantic validation error
             raise UpstreamError(f"malformed payload: {exc}", retryable=True) from exc
-
-        return RateQuote(base=payload.base, as_of=payload.date, rates=payload.rates, source="live")
 
     async def _fallback(self, key: object, base: str, cause: Exception) -> RateQuote:
         stale = self.cache.get_stale(key)
@@ -320,23 +371,31 @@ class MarketClient:
 # --------------------------------------------------------------------------- persistence
 
 
-async def save_snapshot(session: AsyncSession, quote: RateQuote) -> int:
-    """Upsert one row per currency pair for the quote's date. Returns rows written."""
-    if not quote.rates:
-        return 0
+_UPSERT_CHUNK = 500  # keeps us well under SQLite's bound-parameter limit
+
+
+async def save_snapshots(session: AsyncSession, quotes: Sequence[RateQuote]) -> int:
+    """Upsert one row per (base, quote, day). Returns rows written."""
     now = utcnow()
     rows = [
-        {"base": quote.base, "quote": ccy, "rate": rate, "as_of": quote.as_of, "fetched_at": now}
-        for ccy, rate in quote.rates.items()
+        {"base": q.base, "quote": ccy, "rate": rate, "as_of": q.as_of, "fetched_at": now}
+        for q in quotes
+        for ccy, rate in q.rates.items()
     ]
-    stmt = sqlite_insert(RateSnapshot).values(rows)
-    stmt = stmt.on_conflict_do_update(
-        index_elements=["base", "quote", "as_of"],
-        set_={"rate": stmt.excluded.rate, "fetched_at": stmt.excluded.fetched_at},
-    )
-    await session.execute(stmt)
+    for i in range(0, len(rows), _UPSERT_CHUNK):
+        stmt = sqlite_insert(RateSnapshot).values(rows[i : i + _UPSERT_CHUNK])
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["base", "quote", "as_of"],
+            set_={"rate": stmt.excluded.rate, "fetched_at": stmt.excluded.fetched_at},
+        )
+        await session.execute(stmt)
     await session.commit()
     return len(rows)
+
+
+async def save_snapshot(session: AsyncSession, quote: RateQuote) -> int:
+    """Upsert a single quote. Returns rows written."""
+    return await save_snapshots(session, [quote])
 
 
 async def load_latest_snapshot(session: AsyncSession, base: str) -> RateQuote | None:
